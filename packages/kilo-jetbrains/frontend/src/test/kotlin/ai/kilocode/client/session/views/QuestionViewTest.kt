@@ -3,10 +3,14 @@ package ai.kilocode.client.session.views
 import ai.kilocode.client.session.model.Question
 import ai.kilocode.client.session.model.QuestionItem
 import ai.kilocode.client.session.model.QuestionOption
+import ai.kilocode.client.session.model.QuestionRequestState
+import ai.kilocode.client.session.ui.SessionRootPanel
 import ai.kilocode.client.session.ui.style.SessionUiStyle
 import ai.kilocode.client.session.ui.style.SessionEditorStyle
+import ai.kilocode.client.session.views.base.DialogView
 import ai.kilocode.client.session.views.question.QuestionView
 import ai.kilocode.client.ui.HoverIcon
+import ai.kilocode.client.ui.UiStyle
 import ai.kilocode.rpc.dto.QuestionReplyDto
 import com.intellij.ide.ui.laf.darcula.ui.DarculaButtonUI
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
@@ -15,18 +19,24 @@ import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBRadioButton
 import com.intellij.ui.components.JBTextArea
+import com.intellij.util.ui.JBUI
+import com.intellij.util.ui.UIUtil
+import java.awt.BorderLayout
 import java.awt.Component
 import java.awt.Container
 import kotlin.math.abs
 import javax.swing.AbstractButton
 import javax.swing.JButton
+import javax.swing.JComponent
+import javax.swing.ScrollPaneConstants
 import javax.swing.SwingUtilities
 
 @Suppress("UnstableApiUsage")
 class QuestionViewTest : BasePlatformTestCase() {
 
-    private val replies = mutableListOf<Pair<String, QuestionReplyDto>>()
+    private val replies = mutableListOf<Triple<String, QuestionReplyDto, List<List<String>>>>()
     private val rejects = mutableListOf<String>()
+    private val roots = mutableListOf<SessionRootPanel>()
     private var scrolls = 0
     private lateinit var view: QuestionView
 
@@ -34,10 +44,19 @@ class QuestionViewTest : BasePlatformTestCase() {
         super.setUp()
         view = QuestionView(
             project = project,
-            reply = { id, dto -> replies.add(id to dto) },
+            reply = { id, dto, opts -> replies.add(Triple(id, dto, opts)) },
             reject = { id -> rejects.add(id) },
             scroll = { scrolls++ },
         )
+    }
+
+    override fun tearDown() {
+        try {
+            roots.asReversed().forEach { it.removeNotify() }
+            roots.clear()
+        } finally {
+            super.tearDown()
+        }
     }
 
     // ------ empty question ------
@@ -128,6 +147,22 @@ class QuestionViewTest : BasePlatformTestCase() {
         assertTrue(findAll<JBCheckBox>(view).isEmpty())
     }
 
+    fun `test single question hides progress summary`() {
+        view.show(singleSelectQuestion("req_summary"))
+
+        assertTrue(findAll<JBLabel>(view).none { it.text == "1 of 1 questions" && it.isVisible })
+    }
+
+    fun `test single question uses roomy card spacing`() {
+        view.show(singleSelectQuestion("q_single_spacing"))
+
+        val card = card()
+        val ins = card.border.getBorderInsets(card)
+
+        assertEquals(UiStyle.Gap.xl(), ins.top)
+        assertEquals(UiStyle.Gap.pad(), spacer(card).preferredSize.height)
+    }
+
     fun `test single question submit sends selected answer`() {
         view.show(singleSelectQuestion("req_2"))
 
@@ -139,6 +174,7 @@ class QuestionViewTest : BasePlatformTestCase() {
         assertEquals(1, replies.size)
         assertEquals("req_2", replies.single().first)
         assertEquals(listOf(listOf("Minimal")), replies.single().second.answers)
+        assertEquals(listOf(listOf("Minimal")), replies.single().third)
     }
 
     fun `test submit is disabled until question is answered`() {
@@ -237,7 +273,7 @@ class QuestionViewTest : BasePlatformTestCase() {
         )
     }
 
-    fun `test question title uses headerFont and hint uses hintFont`() {
+    fun `test question title uses headerFont and hint uses secondary font`() {
         view.show(singleSelectQuestion("q_fonts"))
 
         val style = SessionEditorStyle.current()
@@ -245,7 +281,58 @@ class QuestionViewTest : BasePlatformTestCase() {
         val hint = text(view, "Select one answer")
 
         assertEquals("title should use headerFont", style.headerFont, title.font)
-        assertEquals("hint should use hintFont", style.hintFont, hint.font)
+        assertEquals("hint should use secondary text font", SessionUiStyle.Text.Secondary.font(style), hint.font)
+    }
+
+    fun `test custom answer editor uses prompt text styling`() {
+        view.show(customSingleQuestion("q_custom_style"))
+
+        findAll<JBRadioButton>(view).first { it.actionCommand == "" }.doClick()
+        val field = findAll<EditorTextField>(view).first()
+        view.addNotify()
+        try {
+            layout(view)
+            UIUtil.dispatchAllInvocationEvents()
+            val editor = field.getEditor(true) ?: error("missing editor")
+            val style = SessionEditorStyle.current()
+
+            assertEquals(style.transcriptFont, field.font)
+            assertEquals(style.transcriptFont.fontName, editor.colorsScheme.editorFontName)
+            assertEquals(style.transcriptFont.size, editor.colorsScheme.editorFontSize)
+            assertEquals(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER, editor.scrollPane.horizontalScrollBarPolicy)
+            val ins = editor.scrollPane.viewportBorder.getBorderInsets(editor.scrollPane)
+            val pad = JBUI.scale(SessionUiStyle.View.Prompt.EDITOR_HORIZONTAL_INSET)
+            assertEquals(pad, ins.left)
+            assertEquals(pad, ins.right)
+            assertTrue(editor.settings.isUseSoftWraps)
+            assertFalse(editor.settings.isPaintSoftWraps)
+        } finally {
+            view.hideView()
+            view.removeNotify()
+        }
+    }
+
+    fun `test custom answer editor style updates use transcript font`() {
+        view.show(customSingleQuestion("q_custom_style_update"))
+
+        findAll<JBRadioButton>(view).first { it.actionCommand == "" }.doClick()
+        val field = findAll<EditorTextField>(view).first()
+        view.addNotify()
+        try {
+            layout(view)
+            UIUtil.dispatchAllInvocationEvents()
+            val editor = field.getEditor(true) ?: error("missing editor")
+            val style = SessionEditorStyle.create(family = "Courier New", size = 26)
+
+            view.applyStyle(style)
+
+            assertEquals(style.transcriptFont, field.font)
+            assertEquals(style.transcriptFont.fontName, editor.colorsScheme.editorFontName)
+            assertEquals(style.transcriptFont.size, editor.colorsScheme.editorFontSize)
+        } finally {
+            view.hideView()
+            view.removeNotify()
+        }
     }
 
     // ------ multi-question navigation ------
@@ -285,6 +372,23 @@ class QuestionViewTest : BasePlatformTestCase() {
         assertEquals(1, replies.size)
         assertEquals("q_nav", replies.single().first)
         assertEquals(listOf(listOf("Minimal"), listOf("Unit")), replies.single().second.answers)
+    }
+
+    fun `test multi question progress header has top padding`() {
+        view.show(twoItemQuestion("q_progress_padding"))
+
+        val card = card()
+        val outer = card.border.getBorderInsets(card)
+        val summary = findAll<JBLabel>(view).first { it.text == "1 of 2 questions" }
+        val panel = summary.parent as JComponent
+        val ins = panel.border.getBorderInsets(panel)
+
+        assertEquals(UiStyle.Gap.sm(), outer.top)
+        assertEquals(0, ins.top)
+        assertEquals(0, ins.left)
+        assertEquals(UiStyle.Gap.sm(), ins.bottom)
+        assertEquals(0, ins.right)
+        assertEquals(UiStyle.Gap.pad(), spacer(card).preferredSize.height)
     }
 
     fun `test multi question uses review before submit`() {
@@ -461,8 +565,8 @@ class QuestionViewTest : BasePlatformTestCase() {
         val dismiss = button(view, "Dismiss")
         val submit = button(view, "Submit")
 
-        assertEquals(SessionUiStyle.View.surface(), dismiss.background)
-        assertEquals(SessionUiStyle.View.surface(), submit.background)
+        assertEquals(SessionUiStyle.View.Surface.bgColor(), dismiss.background)
+        assertEquals(SessionUiStyle.View.Surface.bgColor(), submit.background)
     }
 
     fun `test review submit and back buttons have correct primary state on review page`() {
@@ -508,6 +612,7 @@ class QuestionViewTest : BasePlatformTestCase() {
 
     fun `test selection requests scroll to bottom`() {
         view.show(singleSelectQuestion("q_scroll"))
+        scrolls = 0
 
         option<JBRadioButton>(view, "Minimal").doClick()
 
@@ -516,6 +621,7 @@ class QuestionViewTest : BasePlatformTestCase() {
 
     fun `test question navigation requests scroll to bottom`() {
         view.show(twoItemQuestion("q_nav_scroll"))
+        scrolls = 0
 
         option<JBRadioButton>(view, "Minimal").doClick()
         button(view, "Next").doClick()
@@ -594,6 +700,37 @@ class QuestionViewTest : BasePlatformTestCase() {
         assertFalse(view.isVisible)
         assertEquals(1, replies.size)
         assertEquals(listOf(listOf("my custom answer")), replies.single().second.answers)
+        assertEquals(listOf(emptyList<String>()), replies.single().third)
+    }
+
+    fun `test plan follow-up sends selected option labels separately`() {
+        view.show(
+            Question(
+                id = "q_plan",
+                items = listOf(
+                    QuestionItem(
+                        question = "Ready to implement?",
+                        header = "Implement",
+                        options = listOf(
+                            QuestionOption("Start new session", "Implement in a fresh session with a clean context"),
+                            QuestionOption("Continue here", "Implement the plan in this session", mode = "code"),
+                        ),
+                        multiple = false,
+                        custom = true,
+                    )
+                ),
+            )
+        )
+
+        assertLabelsContain(view, "Ready to implement?")
+        assertLabelsContain(view, "Start new session")
+        assertLabelsContain(view, "Continue here")
+        assertLabelsContain(view, "Add your own response")
+        option<JBRadioButton>(view, "Continue here").doClick()
+        button(view, "Submit").doClick()
+
+        assertEquals(listOf(listOf("Continue here")), replies.single().second.answers)
+        assertEquals(listOf(listOf("Continue here")), replies.single().third)
     }
 
     fun `test custom editor grows for wrapped input`() {
@@ -609,6 +746,33 @@ class QuestionViewTest : BasePlatformTestCase() {
         ed.text = "wrapped ".repeat(30)
 
         assertTrue("custom editor should grow when soft-wrapped text needs more lines", ed.preferredSize.height > initial)
+    }
+
+    fun `test custom editor enables vertical scrollbar only after cap`() {
+        view.show(customSingleQuestion("q_custom_cap"))
+        val root = realize(view, 240, 600)
+
+        val customRadio = findAll<JBRadioButton>(view).first { it.actionCommand == "" }
+        customRadio.doClick()
+        layoutTree(root)
+
+        val ed = findAll<EditorTextField>(view).first()
+        val editor = ed.getEditor(false)!!
+        assertEquals(ScrollPaneConstants.VERTICAL_SCROLLBAR_NEVER, editor.scrollPane.verticalScrollBarPolicy)
+
+        ed.text = (1..40).joinToString("\n") { "line $it" }
+        layoutTree(root)
+        UIUtil.dispatchAllInvocationEvents()
+
+        assertTrue(ed.preferredSize.height <= root.height / 3)
+        assertEquals(ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED, editor.scrollPane.verticalScrollBarPolicy)
+        assertEquals(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER, editor.scrollPane.horizontalScrollBarPolicy)
+
+        ed.text = "short"
+        layoutTree(root)
+        UIUtil.dispatchAllInvocationEvents()
+
+        assertEquals(ScrollPaneConstants.VERTICAL_SCROLLBAR_NEVER, editor.scrollPane.verticalScrollBarPolicy)
     }
 
     fun `test blank custom input does not enable submit`() {
@@ -664,6 +828,18 @@ class QuestionViewTest : BasePlatformTestCase() {
         option<JBRadioButton>(view, "Minimal").doClick()
 
         assertNull("Empty custom editor should be removed after selecting a normal option", findAll<EditorTextField>(view).firstOrNull { it.parent != null })
+    }
+
+    fun `test empty custom editor is detached after forcing underlying editor creation`() {
+        view.show(customSingleQuestion("q_custom_editor_release"))
+        findAll<JBRadioButton>(view).first { it.actionCommand == "" }.doClick()
+        val field = findAll<EditorTextField>(view).first()
+        val editor = field.getEditor(true)
+        assertSame(editor, field.getEditor(false))
+
+        option<JBRadioButton>(view, "Minimal").doClick()
+
+        assertNull(SwingUtilities.getAncestorOfClass(QuestionView::class.java, field))
     }
 
     fun `test focusing retained custom editor reselects custom response`() {
@@ -823,6 +999,86 @@ class QuestionViewTest : BasePlatformTestCase() {
         assertEquals("Custom editor should have preserved text", "preserved text", editorAfterBack!!.text)
     }
 
+    // ------ re-show while already visible (hidden-session reveal resync) ------
+
+    fun `test re-showing same question preserves custom text and page position`() {
+        view.show(
+            Question(
+                id = "q_reveal_same",
+                items = listOf(
+                    QuestionItem(
+                        question = "How?",
+                        header = "H",
+                        options = listOf(QuestionOption("X", "")),
+                        multiple = false,
+                        custom = true,
+                    ),
+                    QuestionItem(
+                        question = "What?",
+                        header = "W",
+                        options = listOf(QuestionOption("Y", "")),
+                        multiple = false,
+                        custom = false,
+                    ),
+                ),
+            )
+        )
+        findAll<JBRadioButton>(view).first { it.actionCommand == "" }.doClick()
+        findAll<EditorTextField>(view).first().text = "typed answer"
+        button(view, "Next").doClick()
+
+        val before = scrolls
+        // Same question object arrives again — e.g. the containing session UI was hidden while the
+        // question was active and is now revealed.
+        view.show(
+            Question(
+                id = "q_reveal_same",
+                items = listOf(
+                    QuestionItem(
+                        question = "How?",
+                        header = "H",
+                        options = listOf(QuestionOption("X", "")),
+                        multiple = false,
+                        custom = true,
+                    ),
+                    QuestionItem(
+                        question = "What?",
+                        header = "W",
+                        options = listOf(QuestionOption("Y", "")),
+                        multiple = false,
+                        custom = false,
+                    ),
+                ),
+            )
+        )
+
+        assertTrue(view.isVisible)
+        assertTrue("Re-showing the same question should still request a scroll", scrolls > before)
+        assertLabelsContain(view, "What?")
+        navButton(view, "Back").doClick()
+        val editor = findAll<EditorTextField>(view).firstOrNull()
+        assertNotNull("Custom editor should still be present after reveal", editor)
+        assertEquals("Custom text should survive a same-question reveal", "typed answer", editor!!.text)
+    }
+
+    fun `test showing a different question after reveal resets state`() {
+        view.show(customSingleQuestion("q_reveal_a"))
+        findAll<JBRadioButton>(view).first { it.actionCommand == "" }.doClick()
+        findAll<EditorTextField>(view).first().text = "stale"
+
+        view.show(customSingleQuestion("q_reveal_b"))
+
+        assertTrue(view.isVisible)
+        assertFalse(
+            "A new request id must reset the custom radio selection",
+            findAll<JBRadioButton>(view).first { it.actionCommand == "" }.isSelected,
+        )
+        assertNull(
+            "A new request id must not retain the previous custom editor",
+            findAll<EditorTextField>(view).firstOrNull { it.text == "stale" },
+        )
+    }
+
     fun `test optionless custom question is answerable`() {
         view.show(
             Question(
@@ -858,6 +1114,80 @@ class QuestionViewTest : BasePlatformTestCase() {
         assertEquals(listOf(listOf("my answer")), replies.single().second.answers)
     }
 
+    // ------ refused decision ------
+
+    fun `test state-only show keeps the selection and shows the failure`() {
+        val q = singleSelectQuestion("q_refused")
+        view.show(q)
+        option<JBRadioButton>(view, "Minimal").doClick()
+
+        view.show(q.copy(state = QuestionRequestState.ERROR, message = "boom"))
+
+        assertTrue(view.isVisible)
+        assertTrue(
+            "A state-only show must keep the answer the user picked",
+            option<JBRadioButton>(view, "Minimal").isSelected,
+        )
+        val failure = findAll<JBLabel>(view).first { it.text == "boom" }
+        assertTrue("The refusal should be shown", failure.isVisible)
+    }
+
+    fun `test state-only show clears a previous failure`() {
+        val q = singleSelectQuestion("q_recovered")
+        view.show(q)
+        view.show(q.copy(state = QuestionRequestState.ERROR, message = "boom"))
+
+        view.show(q.copy(state = QuestionRequestState.PENDING, message = null))
+
+        assertTrue(
+            "A recovered question must not keep showing the refusal",
+            findAll<JBLabel>(view).none { it.text == "boom" && it.isVisible },
+        )
+    }
+
+    fun `test refused reply restores the answers after the card hides`() {
+        val q = singleSelectQuestion("q_restore")
+        view.show(q)
+        option<JBRadioButton>(view, "Minimal").doClick()
+        button(view, "Submit").doClick()
+
+        assertFalse("Submitting hides the card until the outcome is known", view.isVisible)
+
+        view.show(q.copy(state = QuestionRequestState.ERROR, message = "boom"))
+
+        assertTrue(view.isVisible)
+        assertTrue(
+            "A refused reply must restore the answer the user gave",
+            option<JBRadioButton>(view, "Minimal").isSelected,
+        )
+        assertTrue(
+            "The refusal should be shown",
+            findAll<JBLabel>(view).any { it.text == "boom" && it.isVisible },
+        )
+    }
+
+    fun `test submitted question is not shown again while it waits`() {
+        val q = singleSelectQuestion("q_waiting")
+        view.show(q)
+        option<JBRadioButton>(view, "Minimal").doClick()
+        button(view, "Submit").doClick()
+
+        view.show(q.copy(state = QuestionRequestState.RESPONDING))
+
+        assertFalse("A request already sent stays off screen", view.isVisible)
+    }
+
+    fun `test submitted question disables its actions`() {
+        val q = singleSelectQuestion("q_inflight")
+        view.show(q)
+        option<JBRadioButton>(view, "Minimal").doClick()
+
+        view.show(q.copy(state = QuestionRequestState.RESPONDING))
+
+        assertFalse("A request already sent cannot be sent again", button(view, "Submit").isEnabled)
+        assertFalse("A request already sent cannot be dismissed again", button(view, "Dismiss").isEnabled)
+    }
+
     // ------ helpers ------
 
     /**
@@ -877,9 +1207,27 @@ class QuestionViewTest : BasePlatformTestCase() {
     private fun text(root: Container, value: String): JBTextArea =
         findAll<JBTextArea>(root).first { it.text == value }
 
+    private fun card(): DialogView = findAll<DialogView>(view).distinct().single()
+
+    private fun spacer(card: DialogView): Component {
+        val north = (card.layout as BorderLayout).getLayoutComponent(BorderLayout.NORTH) as Container
+        return north.components.last()
+    }
+
     private fun layout(root: Container, width: Int = 400) {
         root.setSize(width, root.preferredSize.height)
         layoutTree(root)
+    }
+
+    private fun realize(child: Component, width: Int, height: Int): SessionRootPanel {
+        val root = SessionRootPanel()
+        root.setSize(width, height)
+        root.content.add(child, BorderLayout.CENTER)
+        root.addNotify()
+        layoutTree(root)
+        UIUtil.dispatchAllInvocationEvents()
+        roots.add(root)
+        return root
     }
 
     private fun layoutTree(root: Container) {

@@ -9,14 +9,22 @@ import {
   sanitizeCustomProviderConfig,
   withCustomProviderDeletions,
 } from "./shared/custom-provider"
-import { CUSTOM_PROVIDER_PACKAGE, KILO_AUTO, parseModelString } from "./shared/provider-model"
-import { configFeatures } from "./features"
+import { isCustomProviderPackage, KILO_AUTO, KILO_PROVIDER_ID, parseModelString } from "./shared/provider-model"
+import { configFeatures, serverFeatures } from "./features"
+import { byok, byokError, byokUnavailable, readPolicy } from "./kilo-provider/managed-policy"
+import { fetchOpenAIModels, FetchModelsError } from "./shared/fetch-models"
 
 /**
  * Compute the default model selection from CLI config, VS Code settings, or hardcoded fallback.
  * Pure function — takes cachedConfig and vscode settings as parameters.
  */
 type AuthState = "api" | "oauth" | "wellknown"
+
+/** API key retained extension-side for authenticated model fetches (#10139). */
+export interface StoredProviderKey {
+  key: string
+  baseURL: string
+}
 
 function disabledWithout(list: string[] | undefined, id: string) {
   return (list ?? []).filter((item) => item !== id)
@@ -27,7 +35,7 @@ function record(value: unknown): value is Record<string, unknown> {
 }
 
 function customProvider(config: unknown) {
-  return record(config) && config.npm === CUSTOM_PROVIDER_PACKAGE
+  return record(config) && isCustomProviderPackage(config.npm)
 }
 
 function same(a: unknown, b: unknown): boolean {
@@ -44,7 +52,7 @@ function same(a: unknown, b: unknown): boolean {
   return akeys.every((key, index) => key === bkeys[index] && same(a[key], b[key]))
 }
 
-/** Fetch auth methods alongside the provider list. Auth states default to empty (endpoint not yet available). */
+/** Fetch provider availability and authentication state without exposing stored credentials. */
 export async function fetchProviderData(client: KiloClient, dir: string) {
   const authRequest =
     typeof client.provider.auth === "function"
@@ -53,23 +61,114 @@ export async function fetchProviderData(client: KiloClient, dir: string) {
           .then((r) => r.data ?? {})
           .catch(() => ({}))
       : Promise.resolve({})
+  const kiloRequest = client.kilo
+    .authStatus({ directory: dir }, { throwOnError: true })
+    .then((r) => r.data)
+    .catch(() => undefined)
 
-  const [{ data: response }, authMethods] = await Promise.all([
+  const [{ data: response }, authMethods, kiloAuth, policy] = await Promise.all([
     client.provider.list({ directory: dir }, { throwOnError: true }),
     authRequest,
+    kiloRequest,
+    readPolicy(client, dir),
   ])
   const authStates: Record<string, AuthState> = {}
+  const storedKeys: Record<string, StoredProviderKey> = {}
   const all = response.all.map((item) => {
     const raw = item as Record<string, unknown>
     if (typeof raw.id === "string" && typeof raw.key === "string" && raw.key) {
       authStates[raw.id] = "api"
+      // Retain the key on the extension side so model fetches for an existing
+      // provider can authenticate without the webview ever seeing the secret
+      // (#10139). Only providers with a configured baseURL are retained — the
+      // fetch handler requires a URL match before applying a stored key.
+      const options = record(raw.options) ? raw.options : undefined
+      const baseURL = options && typeof options.baseURL === "string" ? options.baseURL : undefined
+      if (baseURL) storedKeys[raw.id] = { key: raw.key, baseURL }
     }
     if (!("key" in raw)) return item
     const next = { ...raw }
     delete next.key
     return next as (typeof response.all)[number]
   })
-  return { response: { ...response, all }, authMethods, authStates }
+  delete authStates[KILO_PROVIDER_ID]
+  if (kiloAuth?.authenticated && kiloAuth.type) authStates[KILO_PROVIDER_ID] = kiloAuth.type
+  const organizationId = kiloAuth ? (kiloAuth.organizationId ?? null) : undefined
+  const defaults = { ...response.default }
+  if (organizationId) {
+    const models = all.find((item) => item.id === KILO_PROVIDER_ID)?.models ?? {}
+    const recommended = response.default[KILO_PROVIDER_ID]
+    const model = recommended && Object.hasOwn(models, recommended) ? recommended : Object.keys(models).at(0)
+    if (model) defaults[KILO_PROVIDER_ID] = model
+    if (!model) delete defaults[KILO_PROVIDER_ID]
+  }
+  if (!kiloAuth) delete defaults[KILO_PROVIDER_ID]
+  const restriction = byok(policy)
+  return {
+    response: {
+      ...response,
+      all: kiloAuth ? all : all.filter((item) => item.id !== KILO_PROVIDER_ID),
+      connected: kiloAuth ? response.connected : response.connected.filter((id) => id !== KILO_PROVIDER_ID),
+      default: defaults,
+    },
+    authMethods,
+    authStates,
+    storedKeys,
+    organizationId,
+    ready: !!kiloAuth,
+    unavailable: catalogUnavailable(response.failed, all, organizationId),
+    byokRestricted: restriction === "unavailable" ? undefined : restriction === "restricted",
+  }
+}
+
+/** An organization's Kilo catalog failed to load, so Kilo has no models to pick. */
+function catalogUnavailable(
+  failed: string[] | undefined,
+  all: ReadonlyArray<{ id: string; models: Record<string, unknown> }>,
+  organizationId: string | null | undefined,
+) {
+  if (!organizationId || !failed?.includes(KILO_PROVIDER_ID)) return false
+  return Object.keys(all.find((item) => item.id === KILO_PROVIDER_ID)?.models ?? {}).length === 0
+}
+
+/**
+ * Resolve the stored API key for a model fetch on an existing provider.
+ * The key is only applied when the requested URL matches the provider's
+ * configured baseURL, so a stored secret can never be redirected to a
+ * different host (e.g. after the user edits the URL field).
+ */
+export function resolveStoredKey(
+  storedKeys: Record<string, StoredProviderKey>,
+  providerID: unknown,
+  url: string,
+): string | undefined {
+  if (typeof providerID !== "string" || !providerID) return undefined
+  const stored = storedKeys[providerID]
+  if (!stored) return undefined
+  const normalize = (value: string) => value.trim().replace(/\/+$/, "")
+  return normalize(stored.baseURL) === normalize(url) ? stored.key : undefined
+}
+
+export async function fetchCustomModels(
+  client: KiloClient | null,
+  dir: string,
+  current: () => boolean,
+  options: () => Parameters<typeof fetchOpenAIModels>[0] & {
+    providerID: unknown
+    storedKeys: Record<string, StoredProviderKey>
+  },
+) {
+  const unavailable = () => new FetchModelsError(byokUnavailable)
+  if (!client || !current()) throw unavailable()
+  const status = byok(await readPolicy(client, dir))
+  if (!current()) throw unavailable()
+  const error = byokError(status)
+  if (error) throw new FetchModelsError(error)
+  const opts = options()
+  const key = opts.apiKey ?? resolveStoredKey(opts.storedKeys, opts.providerID, opts.baseURL)
+  const models = await fetchOpenAIModels({ baseURL: opts.baseURL, apiKey: key, headers: opts.headers })
+  if (!current()) throw unavailable()
+  return models
 }
 
 export function buildActionContext(
@@ -201,7 +300,7 @@ async function refreshConfig(ctx: ActionContext, setCachedConfig: SetCachedConfi
     ctx.client.global.config.get({ throwOnError: true }),
   ])
   if (!config) return
-  const features = configFeatures(config)
+  const features = configFeatures(config, await serverFeatures(ctx.client, ctx.workspaceDir))
   setCachedConfig({ type: "configLoaded", config, globalConfig: global, features })
   ctx.postMessage({ type: "configUpdated", config, globalConfig: global, features })
 }
@@ -223,11 +322,11 @@ async function removeAuth(ctx: ActionContext, id: string, configured: boolean) {
   }
 }
 
-async function removeCustom(ctx: ActionContext, id: string, global: Config, merged: Config) {
+async function removeConfigured(ctx: ActionContext, id: string, global: Config, merged: Config) {
   const cfg = global.provider?.[id]
   const effective = merged.provider?.[id]
   const tasks = []
-  if (customProvider(cfg)) {
+  if (cfg) {
     tasks.push(
       saveGlobal(ctx, {
         provider: { [id]: null },
@@ -235,22 +334,10 @@ async function removeCustom(ctx: ActionContext, id: string, global: Config, merg
       }),
     )
   }
-  if (customProvider(effective)) {
+  if (effective) {
     tasks.push(saveProject(ctx, { provider: { [id]: null } }))
   }
   await Promise.all(tasks)
-}
-
-async function disableConfigured(ctx: ActionContext, id: string, config: Config) {
-  const disabled = config.disabled_providers ?? []
-  if (disabled.includes(id)) return
-  await saveGlobal(ctx, { disabled_providers: [...disabled, id] })
-}
-
-async function enableConfigured(ctx: ActionContext, id: string, config: Config) {
-  const disabled = disabledWithout(config.disabled_providers, id)
-  if (disabled.length === (config.disabled_providers ?? []).length) return
-  await saveGlobal(ctx, { disabled_providers: disabled })
 }
 
 export async function connectProvider(
@@ -279,12 +366,13 @@ export async function authorizeProviderOAuth(
   requestId: string,
   providerID: string,
   method: number,
+  inputs?: Record<string, string>,
 ) {
   const id = validateID(ctx, requestId, providerID, "authorize")
   if (!id) return
   try {
     const { data: authorization } = await ctx.client.provider.oauth.authorize(
-      { providerID: id, method, directory: ctx.workspaceDir },
+      { providerID: id, method, directory: ctx.workspaceDir, inputs },
       { throwOnError: true },
     )
     if (!authorization) {
@@ -346,36 +434,20 @@ export async function disconnectProvider(
     const effective = config.merged.provider?.[id]
     const configured = !!cfg || !!effective
     const custom = customProvider(cfg) || customProvider(effective)
-    const { response } = await fetchProviderData(ctx.client, ctx.workspaceDir)
-    const active = response.all.find((item) => item.id === id)
-    const oauth = active?.source === "custom" && configured && !custom
-
-    // Config-sourced providers may not have auth store entries because
-    // credentials can come from config or env, so auth removal is non-fatal.
-    await removeAuth(ctx, id, configured)
+    // Remove stored credentials and config so configured providers cannot
+    // reconnect automatically with an old key after logout.
+    await removeAuth(ctx, id, custom)
 
     if (id === "kilo") {
       ctx.postMessage({ type: "profileData", data: null })
     }
 
-    if (custom) {
-      await removeCustom(ctx, id, config.global, config.merged)
+    if (configured) {
+      await removeConfigured(ctx, id, config.global, config.merged)
     }
-
-    // Config-sourced built-in providers stay "connected" after auth.remove
-    // because the server rebuilds state from config. Add to disabled_providers
-    // so the server excludes them while preserving config for re-enable.
-    if (configured && !oauth && !custom) {
-      await disableConfigured(ctx, id, config.global)
-    }
-
-    if (oauth) {
-      await enableConfigured(ctx, id, config.global)
-    }
-
-    if (configured) await refreshConfig(ctx, setCachedConfig)
 
     await ctx.disposeGlobal(`provider disconnect (${id})`)
+    if (configured) await refreshConfig(ctx, setCachedConfig)
     await ctx.fetchAndSendProviders()
     ctx.postMessage({ type: "providerDisconnected", requestId, providerID: id })
   } catch (error) {
@@ -425,9 +497,10 @@ export async function saveCustomProvider(
 
     const merged = await ctx.client.config.get({ directory: ctx.workspaceDir }, { throwOnError: true })
     const config = merged.data ?? updated
-    const msg = { type: "configLoaded", config, globalConfig: updated, features: configFeatures(config) }
+    const features = configFeatures(config, await serverFeatures(ctx.client, ctx.workspaceDir))
+    const msg = { type: "configLoaded", config, globalConfig: updated, features }
     setCachedConfig(msg)
-    ctx.postMessage({ type: "configUpdated", config, globalConfig: updated, features: configFeatures(config) })
+    ctx.postMessage({ type: "configUpdated", config, globalConfig: updated, features })
 
     const auth = resolveCustomProviderAuth(apiKey, apiKeyChanged)
 

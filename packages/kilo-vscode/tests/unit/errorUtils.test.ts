@@ -6,6 +6,7 @@ import {
   parseProviderAuthError,
   isUnauthorizedPaidModelError,
   isUnauthorizedPromotionLimitError,
+  isSignedOutError,
 } from "../../webview-ui/src/utils/errorUtils"
 
 type AssistantError = AssistantMessage["error"]
@@ -27,6 +28,26 @@ describe("unwrapError", () => {
   it("strips leading 'Error: ' prefix before parsing", () => {
     const json = JSON.stringify({ message: "connection refused" })
     expect(unwrapError(`Error: ${json}`)).toBe("connection refused")
+  })
+
+  it("formats empty provider rate-limit errors", () => {
+    const body = {
+      type: "error",
+      sequence_number: 2,
+      error: { type: "tokens", code: "rate_limit_exceeded", message: "", param: null },
+    }
+    const input = JSON.stringify({ message: JSON.stringify(body) })
+
+    expect(unwrapError(input)).toBe("Provider rate limit exceeded. Please try again shortly.")
+  })
+
+  it("preserves provider details when a rate-limit message is present", () => {
+    const input = JSON.stringify({
+      type: "error",
+      error: { type: "tokens", code: "rate_limit_exceeded", message: "Try again in 30 seconds." },
+    })
+
+    expect(unwrapError(input)).toBe("tokens: Try again in 30 seconds.")
   })
 })
 
@@ -143,5 +164,33 @@ describe("isUnauthorizedPromotionLimitError", () => {
 
   it("returns false for null input", () => {
     expect(isUnauthorizedPromotionLimitError(null)).toBe(false)
+  })
+})
+
+describe("isSignedOutError", () => {
+  // The body the Kilo Gateway answers a rejected credential with.
+  const body = JSON.stringify({
+    error: { code: "INVALID_TOKEN", message: "Your authentication token is invalid. Please sign in again." },
+    error_type: "authentication_required",
+  })
+  const error = (statusCode: number): AssistantError => ({
+    name: "APIError",
+    data: { message: "Unauthorized", statusCode, isRetryable: false, responseBody: body },
+  })
+
+  it("recognises the gateway's rejected-credential response", () => {
+    expect(isSignedOutError(parseAssistantError(error(401)))).toBe(true)
+  })
+
+  it("returns false for INVALID_TOKEN on a status other than 401", () => {
+    expect(isSignedOutError(parseAssistantError(error(400)))).toBe(false)
+  })
+
+  it("returns false for the sign-in prompts served to anonymous users", () => {
+    expect(isSignedOutError({ statusCode: 401, code: "PAID_MODEL_AUTH_REQUIRED" })).toBe(false)
+  })
+
+  it("returns false for null input", () => {
+    expect(isSignedOutError(null)).toBe(false)
   })
 })

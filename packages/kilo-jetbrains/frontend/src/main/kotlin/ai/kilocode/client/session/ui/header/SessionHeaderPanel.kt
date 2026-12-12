@@ -6,13 +6,19 @@ import ai.kilocode.client.session.model.SessionModelEvent
 import ai.kilocode.client.session.ui.style.SessionEditorStyle
 import ai.kilocode.client.session.ui.style.SessionEditorStyleTarget
 import ai.kilocode.client.session.controller.SessionController
+import ai.kilocode.client.session.ui.style.SessionUiStyle
+import ai.kilocode.client.session.views.SessionViewIcons
 import ai.kilocode.client.ui.HoverIcon
 import ai.kilocode.client.ui.UiStyle
+import ai.kilocode.client.ui.layout.Stack
 import ai.kilocode.rpc.dto.TokensDto
+import com.intellij.icons.AllIcons
 import com.intellij.ide.util.PropertiesComponent
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.util.IconLoader
+import com.intellij.ui.JBColor
 import com.intellij.ui.components.JBLabel
+import com.intellij.util.ui.SwingTextTrimmer
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.components.BorderLayoutPanel
 import java.awt.BorderLayout
@@ -27,6 +33,7 @@ import java.awt.event.MouseWheelEvent
 import javax.swing.Box
 import javax.swing.BoxLayout
 import javax.swing.Icon
+import javax.swing.JComponent
 import javax.swing.JPanel
 import javax.swing.JViewport
 import javax.swing.SwingUtilities
@@ -34,12 +41,20 @@ import javax.swing.SwingUtilities
 class SessionHeaderPanel(
     private val controller: SessionController,
     parent: Disposable,
+    private val readonly: Boolean = false,
+    /** Whether this session host supports compaction, re-derived on every [update]. */
+    private val compactVisible: () -> Boolean = { true },
+    /** Whether the shared agent board icon should show, re-derived on every [update]. */
+    private val boardVisible: () -> Boolean = { false },
+    private val onShowBoard: () -> Unit = {},
+    /** Opens a background agent's read-only transcript. See [ai.kilocode.client.session.SessionUi.openSubagent]. */
+    private val onOpenSubagent: (String, String) -> Unit = { _, _ -> },
+    /** Scrolls the transcript to the step (message id, part id) behind a clicked timeline bar. */
+    private val onJumpTimeline: (String, String) -> Unit = { _, _ -> },
 ) : BorderLayoutPanel(), SessionEditorStyleTarget {
 
     companion object {
         private val COMPRESS_ICON: Icon = IconLoader.getIcon("/icons/compress.svg", SessionHeaderPanel::class.java)
-        private val CHEVRON_ICON: Icon = IconLoader.getIcon("/icons/chevron-down.svg", SessionHeaderPanel::class.java)
-        private val CHEVRON_UP_ICON: Icon = RotatedIcon(CHEVRON_ICON)
         private val UP_ICON: Icon = IconLoader.getIcon("/icons/arrow-up.svg", SessionHeaderPanel::class.java)
         private val DOWN_ICON: Icon = IconLoader.getIcon("/icons/arrow-down-to-line.svg", SessionHeaderPanel::class.java)
         private const val TOUCH_BEGIN = 2
@@ -48,21 +63,53 @@ class SessionHeaderPanel(
         internal const val EXPANDED_KEY = "kilo.session.header.expanded"
     }
 
-    private val title = JBLabel()
+    private val title = JBLabel().apply {
+        putClientProperty(SwingTextTrimmer.KEY, SwingTextTrimmer.ELLIPSIS_AT_RIGHT)
+        cursor = java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR)
+        addMouseListener(object : MouseAdapter() {
+            override fun mouseClicked(event: MouseEvent) {
+                toggle()
+            }
+        })
+    }
     private val cost = JBLabel()
     private val context = JBLabel()
-    private val todos = JBLabel()
+    private val agentStrip = BackgroundAgentStrip(
+        readonly = readonly,
+        onOpen = onOpenSubagent,
+        onCancel = controller::cancelBackgroundAgent,
+        onCancelAll = { jobs -> jobs.forEach(controller::cancelBackgroundAgent) },
+        onDismiss = controller::dismissBackgroundAgents,
+        // Same source as the foreground task card's palette (all child sessions, not just the
+        // currently visible background rows), so a promoted agent keeps its hue.
+        avatarColor = { id -> ai.kilocode.client.session.AgentAvatarIdentity.palette(controller.model.childSessions())[id] },
+    )
+    private val todoStrip = TodoStrip()
     private val compact = HoverIcon().apply {
         icon = COMPRESS_ICON
+        cursor = java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR)
+        isVisible = !readonly && compactVisible()
         toolTipText = KiloBundle.message("session.header.compact.description")
         accessibleContext.accessibleName = KiloBundle.message("session.header.compact")
         addActionListener { controller.compact() }
     }
-    private val expand = HoverIcon().apply {
-        icon = CHEVRON_ICON
+    private val board = HoverIcon().apply {
+        icon = SessionViewIcons.bubble
+        cursor = java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR)
+        toolTipText = KiloBundle.message("session.board.tooltip")
+        accessibleContext.accessibleName = KiloBundle.message("session.board.tooltip")
+        addActionListener { onShowBoard() }
+    }
+    private val expand = JBLabel().apply {
+        border = JBUI.Borders.empty(0, UiStyle.Gap.sm())
+        cursor = java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR)
         toolTipText = KiloBundle.message("session.header.expand")
         accessibleContext.accessibleName = KiloBundle.message("session.header.expand")
-        addActionListener { toggle() }
+        addMouseListener(object : MouseAdapter() {
+            override fun mouseClicked(event: MouseEvent) {
+                toggle()
+            }
+        })
     }
     private val timeline = TimelinePanel()
     private val viewport = JViewport().apply {
@@ -72,6 +119,7 @@ class SessionHeaderPanel(
     private var press: Point? = null
     private var origin = Point()
     private var rest = 0.0
+    private var panned = false
     private val bar = ContextBar()
     private val tokenTitle = JBLabel(KiloBundle.message("session.header.tokens"))
     private val input = JBLabel().apply {
@@ -91,16 +139,17 @@ class SessionHeaderPanel(
         iconTextGap = UiStyle.Gap.xs()
     }
     private val top = BorderLayoutPanel()
-    private val right = JPanel(FlowLayout(FlowLayout.RIGHT, UiStyle.Gap.md(), 0)).apply {
-        isOpaque = false
-        add(cost)
-        add(context)
-        add(compact)
-        add(expand)
-    }
+    private val right = Stack.horizontal()
+        .next(cost)
+        .gap(UiStyle.Gap.xl())
+        .next(context)
+        .gap(UiStyle.Gap.sm())
+        .next(board)
+        .gap(UiStyle.Gap.sm())
+        .next(compact)
     private val tokens = JPanel(FlowLayout(FlowLayout.LEFT, 0, 0)).apply {
         isOpaque = false
-        border = JBUI.Borders.empty(UiStyle.Gap.sm(), 0, 0, 0)
+        border = JBUI.Borders.empty(UiStyle.Gap.sm(), UiStyle.Gap.pad(), 0, UiStyle.Gap.pad())
         add(tokenTitle)
         add(Box.createHorizontalStrut(UiStyle.Gap.md()))
         add(input)
@@ -111,37 +160,58 @@ class SessionHeaderPanel(
         add(Box.createHorizontalStrut(UiStyle.Gap.sm()))
         add(cacheWrite)
     }
-    private val todoRow = JPanel(FlowLayout(FlowLayout.LEFT, UiStyle.Gap.md(), 0)).apply {
-        isOpaque = false
-        border = JBUI.Borders.empty(UiStyle.Gap.sm(), 0, 0, 0)
-        add(todos)
-    }
     private val body = JPanel().apply {
         isOpaque = false
         layout = BoxLayout(this, BoxLayout.Y_AXIS)
-        border = JBUI.Borders.empty(UiStyle.Gap.sm(), 0, 0, 0)
+        border = JBUI.Borders.empty(
+            UiStyle.Gap.sm(),
+            UiStyle.Gap.xl(),
+            UiStyle.Gap.md(),
+            UiStyle.Gap.xl(),
+        )
         add(viewport)
         add(tokens)
         add(bar)
-        add(todoRow)
+    }
+    // Always visible regardless of [isExpanded] — background agents and to-dos must not require
+    // expanding the metrics body to be seen (they cannot scroll away). See [Strip].
+    private val strips = JPanel().apply {
+        isOpaque = false
+        layout = BoxLayout(this, BoxLayout.Y_AXIS)
+        border = JBUI.Borders.empty(0, UiStyle.Gap.xl(), UiStyle.Gap.md(), UiStyle.Gap.xl())
+        add(agentStrip)
+        add(todoStrip)
     }
     private var style = SessionEditorStyle.current()
+    private var costValue = ""
 
     init {
         isOpaque = true
         updateUI()
 
+        top.add(expand, BorderLayout.WEST)
         top.add(title, BorderLayout.CENTER)
         top.add(right, BorderLayout.EAST)
         add(top, BorderLayout.NORTH)
+        // SOUTH, not stacked under `top`, so the expandable stats body (CENTER) opens directly
+        // below the title row and the strips stay pinned beneath it.
+        add(strips, BorderLayout.SOUTH)
         timeline.addMouseListener(object : MouseAdapter() {
             override fun mousePressed(event: MouseEvent) {
                 press = event.point
                 origin = viewport.viewPosition
+                panned = false
             }
 
             override fun mouseReleased(event: MouseEvent) {
                 press = null
+            }
+
+            override fun mouseClicked(event: MouseEvent) {
+                if (!SwingUtilities.isLeftMouseButton(event)) return
+                if (panned) return
+                val item = timeline.itemAt(event) ?: return
+                onJumpTimeline(item.message, item.part.id)
             }
         })
         timeline.addMouseMotionListener(object : MouseMotionAdapter() {
@@ -155,6 +225,7 @@ class SessionHeaderPanel(
         controller.model.addListener(parent) { event ->
             when (event) {
                 is SessionModelEvent.HeaderUpdated -> update(event.header)
+                is SessionModelEvent.BackgroundAgentsUpdated -> agentStrip.update(event.agents)
 
                 is SessionModelEvent.MessageAdded,
                 is SessionModelEvent.MessageUpdated,
@@ -167,6 +238,8 @@ class SessionHeaderPanel(
                 is SessionModelEvent.DiffUpdated,
                 is SessionModelEvent.TodosUpdated,
                 is SessionModelEvent.SessionUpdated,
+                is SessionModelEvent.RevertChanged,
+                is SessionModelEvent.QueueChanged,
                 is SessionModelEvent.Compacted,
                 is SessionModelEvent.HistoryLoaded,
                 is SessionModelEvent.Cleared,
@@ -184,10 +257,12 @@ class SessionHeaderPanel(
     override fun updateUI() {
         super.updateUI()
         border = JBUI.Borders.compound(
-            JBUI.Borders.customLine(JBUI.CurrentTheme.ToolWindow.borderColor(), 1, 0, 1, 0),
-            JBUI.Borders.empty(UiStyle.Gap.lg(), UiStyle.Gap.pad(), UiStyle.Gap.sm(), UiStyle.Gap.pad()),
+            JBUI.Borders.customLine(separator(), 0, 0, 1, 0),
+            JBUI.Borders.empty(),
         )
     }
+
+    private fun separator() = JBColor.namedColor("EditorTabs.underTabsBorderColor", JBUI.CurrentTheme.EditorTabs.borderColor())
 
     fun update(header: SessionHeaderSnapshot) {
         val before = isVisible
@@ -203,14 +278,18 @@ class SessionHeaderPanel(
 
         syncExpanded(expanded())
 
-        set(cost, money(header.cost))
+        setCost(money(header.cost))
         set(context, contextText(header.context))
         context.toolTipText = contextTip(header.context)
         setTokens(header.tokens)
-        set(todos, todo(header.todos.completed, header.todos.total))
-        todoRow.isVisible = todos.isVisible
+        todoStrip.update(header.todos.items)
+        // Driven from here as well as from BackgroundAgentsUpdated: the model suppresses a no-change
+        // event, so a session that never had a background agent would otherwise never sync the strip.
+        agentStrip.update(controller.model.backgroundAgents)
 
-        compact.isEnabled = header.canCompact
+        compact.isVisible = !readonly && compactVisible()
+        compact.isEnabled = compact.isVisible && header.canCompact
+        board.isVisible = boardVisible()
         val appended = timeline.setItems(header.timeline)
         sizeTimeline()
         if (viewport.isVisible != timeline.isVisible) viewport.isVisible = timeline.isVisible
@@ -221,22 +300,25 @@ class SessionHeaderPanel(
 
     override fun applyStyle(style: SessionEditorStyle) {
         this.style = style
-        background = style.editorBackground
+        val bg = SessionUiStyle.Colors.sessionBackground()
+        background = bg
         foreground = style.editorForeground
-        top.background = style.editorBackground
-        right.background = style.editorBackground
-        tokens.background = style.editorBackground
-        todoRow.background = style.editorBackground
-        body.background = style.editorBackground
-        viewport.background = style.editorBackground
+        top.background = bg
+        top.isOpaque = true
+        top.border = JBUI.Borders.empty(UiStyle.Gap.md(), UiStyle.Gap.sm(), UiStyle.Gap.md(), UiStyle.Gap.sm())
+        right.background = bg
+        tokens.background = bg
+        body.background = bg
+        viewport.background = bg
         title.font = style.boldFont
         title.foreground = style.editorForeground
         cost.font = style.regularFont
         cost.foreground = style.editorForeground
+        cost.icon = null
         context.font = style.regularFont
         context.foreground = style.editorForeground
-        todos.font = style.smallFont
-        todos.foreground = style.editorForeground
+        agentStrip.applyStyle(style)
+        todoStrip.applyStyle(style)
         tokenTitle.font = style.smallFont
         tokenTitle.foreground = style.editorForeground
         input.font = style.smallFont
@@ -253,16 +335,39 @@ class SessionHeaderPanel(
 
     internal fun titleText(): String = title.text
 
-    internal fun costText(): String = cost.text
+    internal fun titleLabel() = title
+
+    internal fun costText(): String = costValue
+
+    internal fun costTip() = cost.toolTipText
 
     internal fun contextText(): String = context.text
 
-    internal fun foregrounds() = listOf(title, cost, context, todos, tokenTitle, input, output, cacheWrite, cacheRead)
-        .map { it.foreground }
+    internal fun foregrounds() = listOf(title, cost, context).map { it.foreground } +
+        todoStrip.labelForeground() +
+        listOf(tokenTitle, input, output, cacheWrite, cacheRead).map { it.foreground }
 
     internal fun tokenText(): String = listOf(tokenTitle, input, output, cacheWrite, cacheRead)
         .filter { it.isVisible }
         .joinToString(" ") { it.text }
+
+    // ------ background agents strip test accessors ------
+
+    internal fun agentStripPanel(): BackgroundAgentStrip = agentStrip
+
+    // ------ todo strip test accessors (delegate to TodoStrip; kept for existing tests) ------
+
+    internal fun todoText(): String = todoStrip.labelText()
+
+    internal fun todoVisible(): Boolean = todoStrip.isVisible
+
+    internal fun todoListVisible(): Boolean = todoStrip.bodyAttached()
+
+    internal fun todoRowPanel(): JComponent = todoStrip.rowPanel()
+
+    internal fun todoLabel(): JComponent = todoStrip.labelComponent()
+
+    internal fun todoListPanel(): TodoStrip = todoStrip
 
     internal fun tokenTip(): String = tokens.toolTipText
 
@@ -274,11 +379,11 @@ class SessionHeaderPanel(
 
     internal fun cacheWriteText(): String = cacheWrite.text
 
-    internal fun todoText(): String = todos.text
-
-    internal fun todoVisible() = todoRow.isVisible && todos.isVisible
-
     internal fun compactButton() = compact
+
+    internal fun boardButton() = board
+
+    internal fun rightPanel() = right
 
     internal fun expandButton() = expand
 
@@ -358,6 +463,16 @@ class SessionHeaderPanel(
         tokens.isVisible = total > 0
     }
 
+    private fun setCost(value: String?) {
+        costValue = value.orEmpty()
+        cost.text = costValue
+        cost.icon = null
+        val tip = costValue.takeIf { it.isNotBlank() }?.let { KiloBundle.message("session.header.cost.tooltip", it) }
+        cost.toolTipText = tip
+        cost.accessibleContext.accessibleName = tip
+        cost.isVisible = costValue.isNotBlank()
+    }
+
     private fun toggle() {
         val next = !isExpanded()
         syncExpanded(next)
@@ -378,7 +493,10 @@ class SessionHeaderPanel(
 
     private fun collapse(): Boolean {
         val attached = body.parent === this
-        if (!attached) return false
+        if (!attached) {
+            setExpand(false)
+            return false
+        }
         remove(body)
         setExpand(false)
         return attached
@@ -386,7 +504,8 @@ class SessionHeaderPanel(
 
     private fun setExpand(expanded: Boolean) {
         val key = if (expanded) "session.header.collapse" else "session.header.expand"
-        expand.icon = if (expanded) CHEVRON_UP_ICON else CHEVRON_ICON
+        expand.text = ""
+        expand.icon = if (expanded) AllIcons.General.ChevronDown else AllIcons.General.ChevronRight
         expand.toolTipText = KiloBundle.message(key)
         expand.accessibleContext.accessibleName = KiloBundle.message(key)
     }
@@ -404,7 +523,7 @@ class SessionHeaderPanel(
         val start = press ?: return
         val max = limit()
         val x = (origin.x - (event.x - start.x)).coerceIn(0, max)
-        move(x)
+        if (move(x)) panned = true
     }
 
     private fun endTimeline() {

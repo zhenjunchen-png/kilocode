@@ -18,6 +18,8 @@ export interface PermissionFileDiff {
   patch?: string
   additions: number
   deletions: number
+  status?: "added" | "deleted" | "modified"
+  files?: PermissionFileDiff[]
 }
 
 export interface PermissionPatchFile {
@@ -36,12 +38,18 @@ export interface PermissionRequest {
   toolName: string
   patterns: string[]
   always: string[]
+  managed?: { revision: number }
   args: Record<string, unknown> & {
     rules?: string[]
     diff?: string
     filepath?: string
     filediff?: PermissionFileDiff
     files?: PermissionPatchFile[]
+    description?: string
+    heredoc?: boolean
+    skillShell?: boolean
+    commands?: string[]
+    skill?: string
   }
   message?: string
   tool?: { messageID: string; callID: string }

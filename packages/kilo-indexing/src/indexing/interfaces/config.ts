@@ -1,5 +1,8 @@
 import type { EmbedderProvider } from "./manager"
 
+export type ManagedEmbedding = (body: string, validationTimeoutMs?: number) => Promise<Response>
+export type EmbeddingTransport = { managed: ManagedEmbedding } | { beforeEmbedding(): Promise<void> }
+
 /**
  * Configuration state for the code indexing feature.
  *
@@ -17,7 +20,7 @@ export interface CodeIndexConfig {
   kiloOptions?: { apiKey: string; baseUrl?: string; organizationId?: string }
   openAiOptions?: { apiKey: string }
   ollamaOptions?: { baseUrl: string; modelId?: string }
-  openAiCompatibleOptions?: { baseUrl: string; apiKey: string }
+  openAiCompatibleOptions?: { baseUrl: string; apiKey?: string }
   geminiOptions?: { apiKey: string }
   mistralOptions?: { apiKey: string }
   vercelAiGatewayOptions?: { apiKey: string }
@@ -30,6 +33,7 @@ export interface CodeIndexConfig {
   searchMaxResults?: number
   embeddingBatchSize?: number
   scannerMaxBatchRetries?: number
+  fileExtensions: string[]
 }
 
 export type PreviousConfigSnapshot = {
@@ -57,4 +61,5 @@ export type PreviousConfigSnapshot = {
   voyageApiKey?: string
   qdrantUrl?: string
   qdrantApiKey?: string
+  fileExtensions: string[]
 }
